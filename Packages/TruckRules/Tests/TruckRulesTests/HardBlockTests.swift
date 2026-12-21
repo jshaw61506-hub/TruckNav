@@ -73,8 +73,11 @@ final class HardBlockTests: XCTestCase {
     func testBiggerBufferBlocksMore() {
         var cautious = truck
         cautious.heightBuffer = .inches(6)
-        XCTAssertFalse(violations(height(14, 0), truck: cautious).isEmpty)
-        XCTAssertTrue(violations(height(14, 0)).isEmpty)
+        // 6" buffer → working height 14'0". A 13'11" bridge clears the 3"
+        // default but not the 6" buffer; 14'0" exactly is allowed for both.
+        XCTAssertFalse(violations(height(13, 11), truck: cautious).isEmpty)
+        XCTAssertTrue(violations(height(13, 11)).isEmpty)
+        XCTAssertTrue(violations(height(14, 0), truck: cautious).isEmpty)
     }
 
     func testTallerTestTruckIsBlockedBy146thAve() {
