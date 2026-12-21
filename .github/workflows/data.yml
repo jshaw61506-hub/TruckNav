@@ -1,0 +1,114 @@
+name: Michigan data pack
+
+# Builds the routing tiles and clearance database the phone downloads, then
+# drives test routes at every low clearance. Publishes a release only if the
+# route tests pass.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 7 3 * *"   # monthly, 3rd of the month
+
+permissions:
+  contents: write
+
+jobs:
+  michigan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      PACK: pipeline/out/michigan
+      VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python tools
+        run: pip install shapely osmium pytest
+
+      - name: Make disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h .
+
+      - name: Download Michigan OpenStreetMap extract
+        run: |
+          mkdir -p work
+          curl -fsSL -o work/michigan.osm.pbf https://download.geofabrik.de/north-america/us/michigan-latest.osm.pbf
+          curl -fsSL -o work/michigan.osm.pbf.md5 https://download.geofabrik.de/north-america/us/michigan-latest.osm.pbf.md5
+          (cd work && sed 's/michigan-latest/michigan/' michigan.osm.pbf.md5 | md5sum -c -)
+          ls -lh work
+
+      - name: Pipeline unit tests
+        run: python -m pytest -q pipeline/tests
+
+      - name: Build clearance database (OSM + National Bridge Inventory)
+        run: python pipeline/build_clearances.py --pbf work/michigan.osm.pbf --title "Michigan: low and unknown clearances" --out "$PACK"
+
+      - name: Write clearances into the map data
+        run: python pipeline/patch_pbf.py work/michigan.osm.pbf "$PACK/maxheight_patch.json" work/michigan-patched.osm.pbf
+
+      - name: Build Valhalla routing tiles
+        run: |
+          docker run --rm -v "$PWD/work:/data" --entrypoint bash "$VALHALLA_IMAGE" -euc '
+            cd /data
+            valhalla_build_config --mjolnir-tile-dir /data/tiles --mjolnir-tile-extract /data/valhalla_tiles.tar \
+              --mjolnir-timezone /data/timezones.sqlite --mjolnir-admin /data/admins.sqlite \
+              --mjolnir-concurrency 4 > /data/valhalla.json
+            valhalla_build_timezones > /data/timezones.sqlite
+            valhalla_build_admins -c /data/valhalla.json /data/michigan-patched.osm.pbf
+            valhalla_build_tiles -c /data/valhalla.json /data/michigan-patched.osm.pbf
+            valhalla_build_extract -c /data/valhalla.json -v
+          '
+          ls -lh work/valhalla_tiles.tar
+
+      - name: Start Valhalla
+        run: |
+          docker run -d --name valhalla -p 8002:8002 -v "$PWD/work:/data" --entrypoint valhalla_service "$VALHALLA_IMAGE" /data/valhalla.json 2
+          for i in $(seq 1 60); do curl -fs http://localhost:8002/status && exit 0; sleep 5; done
+          docker logs valhalla; exit 1
+
+      - name: Route tests (truck must never go under a low clearance)
+        env:
+          VALHALLA_URL: http://localhost:8002
+          PACK_DIR: ${{ env.PACK }}
+        run: python -m pytest -q -s pipeline/tests/test_golden_routes.py
+
+      - name: Package
+        if: always()
+        run: |
+          mkdir -p release
+          cp "$PACK"/clearances.sqlite "$PACK"/clearances.geojson "$PACK"/clearance_report.md "$PACK"/stats.json release/ || true
+          [ -f work/valhalla_tiles.tar ] && cp work/valhalla_tiles.tar release/ || true
+          python - <<'EOF'
+          import hashlib, json, os, datetime
+          files = {}
+          for f in sorted(os.listdir("release")):
+              h = hashlib.sha256()
+              with open(f"release/{f}", "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              files[f] = {"sha256": h.hexdigest(), "bytes": os.path.getsize(f"release/{f}")}
+          json.dump({"region": "michigan", "built": datetime.date.today().isoformat(), "files": files,
+                     "sources": {"osm": "Geofabrik michigan-latest", "nbi": "BTS NTAD National Bridge Inventory (FHWA, June 2025)"}},
+                    open("release/manifest.json", "w"), indent=2)
+          EOF
+          ls -lh release
+
+      - name: Save report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: michigan-clearance-report
+          path: |
+            release/clearance_report.md
+            release/stats.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="data-michigan-$(date +%Y%m%d)"
+          gh release delete "$tag" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" release/* --title "Michigan data pack $(date +%Y-%m-%d)" \
+            --notes "Routing tiles and clearance database for Michigan. Route tests passed. See clearance_report.md."
