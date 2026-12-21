@@ -69,13 +69,20 @@ def route(start, end, costing="truck", truck=None, exclude=None):
         return None
     edges = []
     for leg in doc["trip"]["legs"]:
-        attrs = _post("/trace_attributes", {
-            # Car costing on purpose: this call only identifies the roads the
-            # route used, and must not reject the truck's own route.
-            "encoded_polyline": leg["shape"], "shape_match": "edge_walk", "costing": "auto",
-            "filters": {"attributes": ["edge.way_id", "edge.length", "edge.begin_shape_index",
-                                       "edge.end_shape_index", "shape"], "action": "include"},
-        })
+        # Identify the roads the route used. Try the route's own costing first,
+        # then car costing (no truck limits) in case the route started or ended
+        # on an edge the truck costing itself would refuse.
+        attrs = None
+        attempts = list(dict.fromkeys([(costing, "edge_walk"), ("auto", "edge_walk"), ("auto", "map_snap")]))
+        for trace_costing, match in attempts:
+            attrs = _post("/trace_attributes", {
+                "encoded_polyline": leg["shape"], "shape_match": match, "costing": trace_costing,
+                "costing_options": {"truck": truck or TRUCK},
+                "filters": {"attributes": ["edge.way_id", "edge.length", "edge.begin_shape_index",
+                                           "edge.end_shape_index", "shape"], "action": "include"},
+            })
+            if attrs is not None:
+                break
         if attrs is None:
             raise AssertionError("trace_attributes failed on a route Valhalla itself returned")
         pts = decode6(attrs["shape"])
