@@ -21,3 +21,7 @@ Thumbs.db
 .venv/
 __pycache__/
 .pytest_cache/
+app/build/
+app/Payload/
+app/TruckNav/Info.plist
+app/*.log

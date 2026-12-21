@@ -1,0 +1,79 @@
+name: iPhone app
+
+# Builds an unsigned TruckNav.ipa on GitHub's free macOS machines (no Mac or
+# Apple account needed here; SideStore signs it on the phone), publishes it as a
+# release, and updates the SideStore source so the phone sees the new version.
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", "Packages/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-app
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+      BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        working-directory: app
+        run: xcodegen generate
+
+      - name: Build (unsigned, for iPhone)
+        working-directory: app
+        run: |
+          set -o pipefail
+          xcodebuild -project TruckNav.xcodeproj -scheme TruckNav -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee build.log | grep -E "error:|warning: .*TruckNav/|BUILD (SUCCEEDED|FAILED)" || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+      - name: Package .ipa
+        working-directory: app
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "TruckNav.app" | head -1)
+          test -n "$APP"
+          test -d "$APP/Frameworks/MapLibre.framework"   # the map library must be inside the app
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry TruckNav.ipa Payload
+          ls -la TruckNav.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="app-v$VERSION"
+          gh release create "$TAG" app/TruckNav.ipa --title "TruckNav $VERSION" \
+            --notes "iPhone app build $VERSION from $(git rev-parse --short HEAD). Install through SideStore." --latest=false
+
+      - name: Update SideStore source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SIZE=$(stat -f %z app/TruckNav.ipa)
+          python3 tools/sidestore_source.py \
+            --version "$VERSION" --build "$BUILD" --size "$SIZE" \
+            --url "https://github.com/${{ github.repository }}/releases/download/app-v$VERSION/TruckNav.ipa" \
+            --icon "https://raw.githubusercontent.com/${{ github.repository }}/main/app/TruckNav/Assets.xcassets/AppIcon.appiconset/AppIcon.png" \
+            --out source.json
+          gh release view sidestore >/dev/null 2>&1 || gh release create sidestore --title "SideStore source" \
+            --notes "Add this source in SideStore: https://github.com/${{ github.repository }}/releases/download/sidestore/source.json" --latest=false
+          gh release upload sidestore source.json --clobber
