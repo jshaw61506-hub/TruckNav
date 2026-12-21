@@ -70,8 +70,9 @@ def route(start, end, costing="truck", truck=None, exclude=None):
     edges = []
     for leg in doc["trip"]["legs"]:
         attrs = _post("/trace_attributes", {
-            "encoded_polyline": leg["shape"], "shape_match": "edge_walk", "costing": costing,
-            "costing_options": {"truck": truck or TRUCK},
+            # Car costing on purpose: this call only identifies the roads the
+            # route used, and must not reject the truck's own route.
+            "encoded_polyline": leg["shape"], "shape_match": "edge_walk", "costing": "auto",
             "filters": {"attributes": ["edge.way_id", "edge.length", "edge.begin_shape_index",
                                        "edge.end_shape_index", "shape"], "action": "include"},
         })
@@ -116,11 +117,23 @@ def distance_to_path_m(pt, path) -> float:
     return best
 
 
-def far_ends(spot, coords, min_m=40.0):
-    """Two points on the road under the spot, on opposite sides of it."""
+def _beyond(end, prev, meters):
+    """A point `meters` past `end`, continuing in the direction prev -> end."""
+    kx, ky = 111_320 * math.cos(math.radians(end[1])), 110_540
+    dx, dy = (end[0] - prev[0]) * kx, (end[1] - prev[1]) * ky
+    n = math.hypot(dx, dy) or 1.0
+    return (end[0] + dx / n * meters / kx, end[1] + dy / n * meters / ky)
+
+
+def far_ends(spot, coords, beyond_m=120.0, min_m=40.0):
+    """Start and end points past both ends of the road under the spot, so the
+    spot sits in the middle of the route. (Valhalla does not apply height
+    limits to the edge a route starts or ends on; see docs/architecture.md.)"""
+    if len(coords) < 2:
+        return None
+    a, b = _beyond(coords[0], coords[1], beyond_m), _beyond(coords[-1], coords[-2], beyond_m)
     def d(c):
-        return distance_to_path_m(c, [(spot[0], spot[1]), (spot[0], spot[1] + 1e-9)])
-    a, b = coords[0], coords[-1]
+        return distance_to_path_m(c, [(spot[0], spot[1]), (spot[0] + 1e-9, spot[1])])
     return (a, b) if d(a) >= min_m and d(b) >= min_m else None
 
 
@@ -203,13 +216,44 @@ def test_excluding_an_underpass_does_not_block_the_bridge_above():
         coords = roads.get(str(sid))
         if not coords or len(coords) < 2:
             continue
-        car = route(coords[0], coords[-1], costing="auto")
+        ends = far_ends((lon, lat), coords)
+        if not ends:
+            continue
+        car = route(*ends, costing="auto")
         if not car or not passes_under(car, sid, (lon, lat)):
             continue
         exercised += 1
-        truck = route(coords[0], coords[-1],
+        truck = route(*ends,
                       exclude=[{"lon": lon, "lat": lat, "radius": 5, "search_filter": {"exclude_bridge": True}}])
         if not truck or not passes_under(truck, sid, (lon, lat)):
             blocked += 1
     print(f"bridges above unknown underpasses exercised: {exercised}, wrongly blocked: {blocked}")
     assert exercised == 0 or blocked / exercised < 0.1
+
+
+def test_starting_on_a_road_with_a_low_bridge_ahead():
+    """Valhalla does not apply height limits to the edge a route starts on. The
+    phone therefore also excludes blocked clearances near the start. Check that
+    this works: start right on the low road, exclude the spot, never pass under."""
+    db = sqlite3.connect(PACK / "clearances.sqlite")
+    rows = db.execute("SELECT id, lon, lat, clearance_m, road_way_id FROM clearances WHERE status='known' "
+                      "AND clearance_m < ? AND road_way_id IS NOT NULL ORDER BY clearance_m LIMIT ?",
+                      (WORKING_HEIGHT, MAX_CASES)).fetchall()
+    roads = json.loads((PACK / "spot_roads.json").read_text())
+    exercised, failures = 0, []
+    for sid, lon, lat, h, way_id in rows:
+        coords = roads.get(sid)
+        ends = far_ends((lon, lat), coords) if coords else None
+        if not ends:
+            continue
+        start, end = coords[0], ends[1]          # start ON the low road
+        car = route(start, end, costing="auto")
+        if not car or not passes_under(car, way_id, (lon, lat)):
+            continue
+        exercised += 1
+        exclude = [{"lon": lon, "lat": lat, "radius": 5, "search_filter": {"exclude_bridge": True}}]
+        truck = route(start, end, exclude=exclude)
+        if truck and passes_under(truck, way_id, (lon, lat)):
+            failures.append(f"{sid} ({h:.2f} m)")
+    print(f"starts next to a low bridge exercised: {exercised}")
+    assert not failures, "excluded low spot still used from a nearby start:\n" + "\n".join(failures)

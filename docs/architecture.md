@@ -112,7 +112,8 @@ The merge code is unit-tested with hand-built conflict cases, for example: OSM s
 ### 4.1 Three layers of protection
 
 1. **Valhalla truck costing (first line).** Each request sends your profile with the buffer already added: `height = 4.11 m + 3 in = 4.19 m`, plus width 2.59 m, length 21.95 m, weight 36.29 t, axle load, 5 axles, and hazmat on or off. Valhalla refuses any segment whose limits are below those numbers.
-2. **Exclusions (second line).** At request time we pass `exclude_polygons` for: unknown clearances near the trip, frost-law roads when frost laws are on, and roads you have blocked. This works on the phone with no rebuild of the tiles.
+2. **Exclusions (second line).** At request time we pass `exclude_locations` (with `search_filter.exclude_bridge`, so the point snaps to the road *under* the structure, not the bridge above) for: unknown clearances near the trip, frost-law roads when frost laws are on, and roads you have blocked. This works on the phone with no rebuild of the tiles.
+   - **Found in testing (Dec 2026):** Valhalla does not apply height limits to the road segment a route *starts or ends on*. If the truck is already on a road with a low bridge ahead, the router can send it under. So the phone also excludes every **known-blocked** clearance within a few miles of the start and the destination. The data workflow's route tests check this exact case.
 3. **Route Guard (third line, our own code).** After Valhalla returns a route, Route Guard walks every meter of it against `clearances.sqlite` and `restrictions.sqlite`. Any hard violation means the route is **thrown away and never shown**. This catches router bugs, bad tile builds and out-of-date data. It is the most heavily tested code in the project.
 
 ### 4.2 Hard blocks (never violated)
