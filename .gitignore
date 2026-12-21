@@ -1,0 +1,20 @@
+# Swift / Xcode build output
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.ipa
+*.xcarchive
+
+# Never commit keys or personal data
+Secrets.plist
+*.local.xcconfig
+.env
+
+# Data pipeline output (published as GitHub Releases instead)
+pipeline/out/
+pipeline/cache/
+
+# OS clutter
+.DS_Store
+Thumbs.db

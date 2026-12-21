@@ -1,0 +1,19 @@
+name: Safety tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  truck-rules:
+    name: TruckRules (height, weight and routing rules)
+    runs-on: ubuntu-latest
+    container: swift:6.0-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Run tests
+        working-directory: Packages/TruckRules
+        run: swift test
