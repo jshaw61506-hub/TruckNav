@@ -19,8 +19,8 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     private(set) var speed: Speed?
     private(set) var isMoving = false
 
-    private let manager = CLLocationManager()
-    private var slowSince: Date?
+    @ObservationIgnored private let manager = CLLocationManager()
+    @ObservationIgnored private var slowSince: Date?
 
     override init() {
         super.init()

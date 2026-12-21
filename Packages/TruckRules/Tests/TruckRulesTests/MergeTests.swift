@@ -2,8 +2,8 @@ import XCTest
 @testable import TruckRules
 
 final class MergeTests: XCTestCase {
-    private func obs(_ source: DataSource, _ raw: String, verified: Bool = false) -> Observation<Length> {
-        Observation(source: source, limit: LimitParser.height(raw), isDriverVerification: verified)
+    private func obs(_ source: DataSource, _ raw: String, verified: Bool = false) -> SourceReading<Length> {
+        SourceReading(source: source, limit: LimitParser.height(raw), isDriverVerification: verified)
     }
 
     func testNoObservationsMeansNoRestriction() {

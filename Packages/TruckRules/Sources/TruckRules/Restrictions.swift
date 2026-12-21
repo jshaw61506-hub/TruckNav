@@ -11,7 +11,7 @@ public enum DataSource: String, Codable, Sendable, CaseIterable {
 }
 
 /// One source's opinion about one limit on one road segment.
-public struct Observation<Value: Comparable & Sendable>: Sendable {
+public struct SourceReading<Value: Comparable & Sendable>: Sendable {
     public var source: DataSource
     public var observedOn: Date?
     public var limit: ParsedLimit<Value>
@@ -49,7 +49,7 @@ extension Limit: Equatable where Value: Equatable {}
 /// and any unreadable report makes the result unknown unless the driver has
 /// verified the sign.
 public enum RestrictionMerge {
-    public static func merge<V: Comparable & Sendable>(_ observations: [Observation<V>]) -> Limit<V> {
+    public static func merge<V: Comparable & Sendable>(_ observations: [SourceReading<V>]) -> Limit<V> {
         guard !observations.isEmpty else { return .none }
 
         var lowest: (value: V, source: DataSource)?

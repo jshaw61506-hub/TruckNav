@@ -24,7 +24,7 @@ final class AppSettings {
 
     var hasAcceptedDisclaimer: Bool { acceptedDisclaimerVersion >= Self.disclaimerVersion }
 
-    private let defaults: UserDefaults
+    @ObservationIgnored private let defaults: UserDefaults
     private static let key = "settings.v1"
 
     private struct Stored: Codable {
