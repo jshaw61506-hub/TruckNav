@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel   # Apple-chip pool was out of capacity (Dec 2026)
     timeout-minutes: 60
     env:
       VERSION: 0.1.${{ github.run_number }}
