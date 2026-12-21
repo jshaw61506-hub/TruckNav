@@ -25,7 +25,7 @@ WORKING_HEIGHT = (13 * 12 + 6 + 3) * INCH          # 13'6" + 3" buffer = 4.191 m
 TRUCK = {"height": round(math.floor(WORKING_HEIGHT * 1000) / 1000 + 0.001, 3),  # 4.192 m, never under the buffer
          "width": 2.59, "length": 21.95, "weight": 36.29, "axle_load": 7.71, "axle_count": 5,
          "hazmat": False, "use_truck_route": 0.9}
-PASS_DISTANCE_M = 8.0      # a route within this distance of the spot is going under it
+PASS_DISTANCE_M = 8.0      # an edge of the road this close to the spot goes under it
 MAX_CASES = 60             # keep the run short; spots are sorted lowest first
 TRUCK_ROAD_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential")
 
@@ -54,6 +54,8 @@ def decode6(s: str) -> list[tuple[float, float]]:
 
 
 def route(start, end, costing="truck", truck=None, exclude=None):
+    """The route as (OSM way id, edge shape) pairs, or None if there is no route.
+    Edges shorter than 5 m (a route just touching a road at its start) are ignored."""
     body = {
         "locations": [{"lon": start[0], "lat": start[1]}, {"lon": end[0], "lat": end[1]}],
         "costing": costing,
@@ -62,16 +64,43 @@ def route(start, end, costing="truck", truck=None, exclude=None):
     }
     if exclude:
         body["exclude_locations"] = exclude
-    req = urllib.request.Request(f"{VALHALLA}/route", data=json.dumps(body).encode(),
+    doc = _post("/route", body)
+    if doc is None:
+        return None
+    edges = []
+    for leg in doc["trip"]["legs"]:
+        attrs = _post("/trace_attributes", {
+            "encoded_polyline": leg["shape"], "shape_match": "edge_walk", "costing": costing,
+            "costing_options": {"truck": truck or TRUCK},
+            "filters": {"attributes": ["edge.way_id", "edge.length", "edge.begin_shape_index",
+                                       "edge.end_shape_index", "shape"], "action": "include"},
+        })
+        if attrs is None:
+            raise AssertionError("trace_attributes failed on a route Valhalla itself returned")
+        pts = decode6(attrs["shape"])
+        for e in attrs.get("edges", []):
+            if e.get("length", 0) < 0.005 or "way_id" not in e:
+                continue
+            edges.append((e["way_id"], pts[e["begin_shape_index"]:e["end_shape_index"] + 1]))
+    return edges
+
+
+def passes_under(edges, way_id, pt) -> bool:
+    """True if the route drives the given road through the spot."""
+    return any(w == way_id and len(seg) >= 2 and distance_to_path_m(pt, seg) <= PASS_DISTANCE_M
+               for w, seg in edges)
+
+
+def _post(path, body):
+    req = urllib.request.Request(f"{VALHALLA}{path}", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            doc = json.load(r)
+            return json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 400:   # "no path could be found": an acceptable answer for a truck
             return None
         raise
-    return [pt for leg in doc["trip"]["legs"] for pt in decode6(leg["shape"])]
 
 
 def distance_to_path_m(pt, path) -> float:
@@ -97,28 +126,29 @@ def far_ends(spot, coords, min_m=40.0):
 
 def spots(where: str, params=()):
     db = sqlite3.connect(PACK / "clearances.sqlite")
-    rows = db.execute(f"SELECT id, lon, lat, clearance_m, road_name, road_ref, road_class FROM clearances "
-                      f"WHERE {where} ORDER BY clearance_m", params).fetchall()
+    rows = db.execute(f"SELECT id, lon, lat, clearance_m, road_name, road_ref, road_class, road_way_id "
+                      f"FROM clearances WHERE {where} AND road_way_id IS NOT NULL ORDER BY clearance_m",
+                      params).fetchall()
     roads = json.loads((PACK / "spot_roads.json").read_text())
-    for sid, lon, lat, h, name, ref, cls in rows:
+    for sid, lon, lat, h, name, ref, cls, way_id in rows:
         if sid in roads and cls in TRUCK_ROAD_CLASSES:
             ends = far_ends((lon, lat), roads[sid])
             if ends:
-                yield sid, (lon, lat), h, f"{name or ref or cls} @ {lat:.5f},{lon:.5f}", ends
+                yield sid, way_id, (lon, lat), h, f"{name or ref or cls} @ {lat:.5f},{lon:.5f}", ends
 
 
 def check_avoids(cases, truck_for=lambda h: TRUCK, exclude_for=lambda pt: None):
-    """Returns (exercised, failures). A case is only exercised if a car would
-    drive under the spot; then the truck must not."""
+    """Returns (exercised, failures). A case is only exercised when a car route
+    uses the road under the spot; then the truck route must not use that road."""
     exercised, failures = 0, []
-    for sid, pt, h, label, (a, b) in list(cases)[:MAX_CASES]:
+    for sid, way_id, pt, h, label, (a, b) in list(cases)[:MAX_CASES]:
         car = route(a, b, costing="auto")
-        if not car or distance_to_path_m(pt, car) > PASS_DISTANCE_M:
+        if not car or not passes_under(car, way_id, pt):
             continue
         exercised += 1
         truck = route(a, b, truck=truck_for(h), exclude=exclude_for(pt))
-        if truck and distance_to_path_m(pt, truck) <= PASS_DISTANCE_M:
-            failures.append(f"{label} ({h if h else 'unknown'} m) id={sid}")
+        if truck and passes_under(truck, way_id, pt):
+            failures.append(f"{label} ({h if h else 'unknown'} m) way={way_id} id={sid}")
     return exercised, failures
 
 
@@ -173,13 +203,13 @@ def test_excluding_an_underpass_does_not_block_the_bridge_above():
         coords = roads.get(str(sid))
         if not coords or len(coords) < 2:
             continue
-        a, b = coords[0], coords[-1]
-        car = route(a, b, costing="auto")
-        if not car or distance_to_path_m((lon, lat), car) > PASS_DISTANCE_M:
+        car = route(coords[0], coords[-1], costing="auto")
+        if not car or not passes_under(car, sid, (lon, lat)):
             continue
         exercised += 1
-        truck = route(a, b, exclude=[{"lon": lon, "lat": lat, "radius": 5, "search_filter": {"exclude_bridge": True}}])
-        if not truck or distance_to_path_m((lon, lat), truck) > PASS_DISTANCE_M:
+        truck = route(coords[0], coords[-1],
+                      exclude=[{"lon": lon, "lat": lat, "radius": 5, "search_filter": {"exclude_bridge": True}}])
+        if not truck or not passes_under(truck, sid, (lon, lat)):
             blocked += 1
     print(f"bridges above unknown underpasses exercised: {exercised}, wrongly blocked: {blocked}")
     assert exercised == 0 or blocked / exercised < 0.1
